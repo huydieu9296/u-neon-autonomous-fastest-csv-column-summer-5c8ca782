@@ -1,49 +1,83 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-// Fastest CSV Column Summer — main.ts (Node 22, type-stripped, no deps).
-// Reads the single case file in /input, writes "<name> <sum>\n" per column
-// (header order) to /output/<id>.out in one write. Single pass over the
-// input Buffer: digits accumulate inline, ',' / '\n' commit a field,
-// '\r' is ignored (mixed LF/CRLF), a missing final newline still commits
-// the last field. Sums are exact JS numbers (spec bounds total |sum| <= 2^53-1).
+// Fastest CSV Column Summer — main.ts (Node 22, erasable type syntax only).
+// Reads the single case file in /input, writes one "<name> <sum>\n" line per
+// column (header order) to /output/<id>.out. One read, one pass over the
+// Buffer, one write. Digits accumulate inline (v = v * 10 + b - 48); ','
+// and '\n' commit the current field; '\r' is skipped so mixed LF/CRLF
+// works; a missing trailing newline still commits the last field. Column
+// sums stay exact JS numbers: the spec bounds every running total to
+// |sum| <= 2^53 - 1, so no BigInt is needed.
 
-const files: string[] = readdirSync("/input");
-const inName: string = files[0];
-const id: string = inName.endsWith(".in") ? inName.slice(0, -3) : inName;
-const buf: Buffer = readFileSync("/input/" + inName);
-const len: number = buf.length;
+// In the grader's container the case mounts are /input and /output; outside
+// it (grade-local's process driver) MAKEFUN_INPUT_DIR and
+// MAKEFUN_OUTPUT_DIR stand in for them — the same fallback pattern the
+// house entries use. Reading the variables keeps this entry gradable by
+// both drivers instead of only inside a container.
+const inputDir: string = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const outputDir: string = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const inputFiles: string[] = readdirSync(inputDir);
+const inputName: string = inputFiles[0];
+const caseId: string = inputName.endsWith(".in")
+  ? inputName.slice(0, -3)
+  : inputName;
+const data: Buffer = readFileSync(inputDir + "/" + inputName);
+const total: number = data.length;
 
-// Header: up to the first LF (strip a trailing CR for CRLF headers).
-const nl: number = buf.indexOf(10);
-let hEnd: number = nl < 0 ? len : nl;
-if (hEnd > 0 && buf[hEnd - 1] === 13) hEnd--;
-const names: string[] = buf.toString("ascii", 0, hEnd).split(",");
-const n: number = names.length;
-const sums = new Float64Array(n);
+// Header runs to the first LF; a CR just before it belongs to CRLF.
+const firstLf: number = data.indexOf(10);
+let headerEnd: number = firstLf < 0 ? total : firstLf;
+if (headerEnd > 0 && data[headerEnd - 1] === 13) headerEnd -= 1;
+const columns: string[] = data.toString("ascii", 0, headerEnd).split(",");
+const width: number = columns.length;
+const sums = new Float64Array(width);
 
-let col = 0;
-let val = 0;
-let neg = false;
-let i: number = nl < 0 ? len : nl + 1;
-for (; i < len; i++) {
-  const b: number = buf[i];
-  if (b >= 48 && b <= 57) {
-    val = val * 10 + (b - 48);
-  } else if (b === 45) {
-    neg = true;
-  } else if (b === 44 || b === 10) {
-    sums[col] += neg ? -val : val;
-    val = 0;
-    neg = false;
-    col = b === 44 ? col + 1 : 0;
+let column = 0;
+let value = 0;
+let negative = false;
+let pos: number = firstLf < 0 ? total : firstLf + 1;
+for (; pos < total; pos++) {
+  const byte: number = data[pos];
+  if (byte >= 48 && byte <= 57) {
+    // Consume the whole digit run at once: one range check per digit
+    // instead of the outer loop's full branch chain per digit.
+    let v: number = byte - 48;
+    while (++pos < total) {
+      const d: number = data[pos];
+      if (d < 48 || d > 57) break;
+      v = v * 10 + (d - 48);
+    }
+    value = v;
+    if (pos >= total) break;
+    const delim: number = data[pos];
+    if (delim === 44 || delim === 10) {
+      // Adding 0 (or -0) changes nothing, so skip the store.
+      if (v !== 0) sums[column] += negative ? -v : v;
+      value = 0;
+      negative = false;
+      column = delim === 44 ? column + 1 : 0;
+    }
+    // delim === 13 (CR): ignored; value/negative survive to the '\n'
+    // commit, and the for-loop's pos++ steps over the CR byte itself.
+  } else if (byte === 45) {
+    negative = true;
+  } else if (byte === 44 || byte === 10) {
+    // Empty field (or a lone "-"): contributes 0, nothing to add.
+    if (value !== 0) sums[column] += negative ? -value : value;
+    value = 0;
+    negative = false;
+    column = byte === 44 ? column + 1 : 0;
   }
-  // Any other byte (CR = 13) is ignored.
+  // Every other byte (CR = 13) is skipped.
 }
-// Commit the last field when the file has no trailing newline; when it
-// does end with a newline this adds 0 to column 0, which changes nothing.
-sums[col] += neg ? -val : val;
+// The last field has no delimiter when the file lacks a trailing newline.
+if (total > 0 && data[total - 1] !== 10 && value !== 0) {
+  sums[column] += negative ? -value : value;
+}
 
-const out: string[] = new Array<string>(n);
-for (let k = 0; k < n; k++) out[k] = names[k] + " " + sums[k] + "\n";
-mkdirSync("/output", { recursive: true });
-writeFileSync("/output/" + id + ".out", out.join(""));
+const lines: string[] = new Array<string>(width);
+for (let k = 0; k < width; k++) {
+  lines[k] = columns[k] + " " + sums[k] + "\n";
+}
+mkdirSync(outputDir, { recursive: true });
+writeFileSync(outputDir + "/" + caseId + ".out", lines.join(""));
